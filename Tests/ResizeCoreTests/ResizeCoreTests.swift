@@ -584,3 +584,151 @@ private func pixel(_ image: CGImage, x: Int, y: Int) -> [UInt8] {
         #expect(o.validationError == nil)
     }
 }
+
+@Suite struct ExtraSizeTests {
+    private func threeSizes() -> ResizeOptions {
+        var o = opts(.width, w: 2400)
+        o.fileSuffix = ""
+        o.extraSizes = [ExtraSize(width: 1200, height: 0, percent: 50, suffix: "-1200"),
+                        ExtraSize(width: 600, height: 0, percent: 25, suffix: "-600")]
+        return o
+    }
+
+    @Test func outputSizesUseEachSizesNumbersAndSuffix() {
+        let sizes = threeSizes().outputSizes
+        #expect(sizes.map(\.width) == [2400, 1200, 600])
+        #expect(sizes.map(\.cleanSuffix) == ["", "-1200", "-600"])
+        #expect(sizes.allSatisfy { $0.extraSizes.isEmpty && $0.method == .width })
+    }
+
+    @Test func extraSizesIgnoredWhenTheMethodHasOneSize() {
+        var o = threeSizes()
+        o.method = .none
+        #expect(o.outputSizes.count == 1)
+        o.method = .crop
+        #expect(o.outputSizes.count == 1)
+        #expect(o.validationError == nil)
+    }
+
+    @Test func validationNeedsDistinctNonEmptySuffixes() {
+        var o = threeSizes()
+        #expect(o.validationError == nil)
+        o.extraSizes[1].suffix = ""
+        #expect(o.validationError?.contains("Extra size 2") == true)
+        o.extraSizes[1].suffix = "-1200"
+        #expect(o.validationError?.contains("different name suffix") == true)
+        o.extraSizes[1].suffix = "-600"
+        o.extraSizes[0].width = 0
+        #expect(o.validationError?.contains("Extra size 1") == true)
+    }
+
+    @Test func oneJobPerSizeAndOneCopyForOtherFiles() throws {
+        let dir = try tempDir()
+        let src = dir.appendingPathComponent("in")
+        let out = dir.appendingPathComponent("out")
+        try FileManager.default.createDirectory(at: src, withIntermediateDirectories: true)
+        try writeImage(src.appendingPathComponent("photo.png"), width: 3000, height: 2000, type: "public.png" as CFString)
+        try Data("x".utf8).write(to: src.appendingPathComponent("notes.txt"))
+
+        let o = threeSizes()
+        let jobs = BatchJobs.collect(from: [src], placement: .folder(out), format: .jpeg,
+                                     suffixes: o.outputSizes.map(\.cleanSuffix), copyNonImageFiles: true)
+        #expect(jobs.map(\.displayName).sorted() == ["in/notes.txt", "in/photo-1200.jpg", "in/photo-600.jpg", "in/photo.jpg"])
+        #expect(jobs.filter { $0.kind == .copy }.map(\.sizeIndex) == [0])
+
+        let resizers = try o.outputSizes.map { try ImageResizer(options: $0) }
+        for job in jobs where job.kind == .resize {
+            try resizers[job.sizeIndex].process(source: job.source, destination: job.destination)
+        }
+        let widths = ["photo.jpg", "photo-1200.jpg", "photo-600.jpg"].map {
+            read(out.appendingPathComponent("in").appendingPathComponent($0)).0.width
+        }
+        #expect(widths == [2400, 1200, 600])
+    }
+
+    @Test func besideOriginalsSkipsEveryEarlierSize() throws {
+        let dir = try tempDir()
+        for name in ["photo.png", "photo-1200.png", "photo-600.png"] {
+            try writeImage(dir.appendingPathComponent(name), width: 20, height: 20, type: "public.png" as CFString)
+        }
+        let jobs = BatchJobs.collect(from: [dir], placement: .besideOriginals, format: .jpeg,
+                                     suffixes: ["-2400", "-1200", "-600"], copyNonImageFiles: false)
+        #expect(Set(jobs.map(\.source.lastPathComponent)) == ["photo.png"])
+        #expect(jobs.count == 3)
+    }
+
+    @Test func oldSettingsDecodeWithoutExtraSizes() throws {
+        let o = try JSONDecoder().decode(ResizeOptions.self, from: Data(#"{"method":2}"#.utf8))
+        #expect(o.extraSizes.isEmpty)
+        #expect(o.watermarkSize == 0 && o.watermarkOpacity == 100)
+    }
+
+    @Test func cancelledScanReturnsNothing() async throws {
+        let dir = try tempDir()
+        for i in 0..<5 {
+            try writeImage(dir.appendingPathComponent("p\(i).png"), width: 4, height: 4, type: "public.png" as CFString)
+        }
+        let task = Task.detached { () -> [BatchJob] in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return BatchJobs.collect(from: [dir], into: dir.appendingPathComponent("out"), format: .jpeg, copyNonImageFiles: false)
+        }
+        #expect(await task.value.isEmpty)
+    }
+}
+
+@Suite struct WatermarkSizeTests {
+    private func resizer(size: Int, placement: WatermarkPlacement = .bottomRight) throws -> ImageResizer {
+        var o = opts(.none)
+        o.watermarkPlacement = placement
+        o.watermarkSize = size
+        return try ImageResizer(options: o)
+    }
+
+    @Test func ownSizeByDefault() throws {
+        let r = try resizer(size: 0)
+        #expect(r.watermarkRect(watermarkWidth: 200, watermarkHeight: 100, canvasWidth: 2000, canvasHeight: 1000).size
+                == CGSize(width: 200, height: 100))
+    }
+
+    @Test func shareOfPictureWidth() throws {
+        let r = try resizer(size: 25)
+        // 25% of 2000 = 500 wide, keeping the 2:1 shape; scales up as well as down.
+        #expect(r.watermarkRect(watermarkWidth: 200, watermarkHeight: 100, canvasWidth: 2000, canvasHeight: 1000).size
+                == CGSize(width: 500, height: 250))
+        #expect(r.watermarkRect(watermarkWidth: 2000, watermarkHeight: 1000, canvasWidth: 400, canvasHeight: 400).size
+                == CGSize(width: 100, height: 50))
+    }
+
+    @Test func neverTallerThanThePicture() throws {
+        let r = try resizer(size: 100)
+        // A tall mark on a wide picture stops at the picture's height.
+        #expect(r.watermarkRect(watermarkWidth: 100, watermarkHeight: 400, canvasWidth: 1000, canvasHeight: 200).size
+                == CGSize(width: 50, height: 200))
+    }
+
+    @Test func opacityBlendsTheMark() throws {
+        let dir = try tempDir()
+        let src = dir.appendingPathComponent("photo.png")
+        try writeImage(src, width: 100, height: 100, type: "public.png" as CFString)
+        let wmURL = dir.appendingPathComponent("mark.png")
+        let ctx = CGContext(data: nil, width: 10, height: 10, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(red: 0, green: 1, blue: 0, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: 10, height: 10))
+        let d = CGImageDestinationCreateWithURL(wmURL as CFURL, "public.png" as CFString, 1, nil)!
+        CGImageDestinationAddImage(d, ctx.makeImage()!, nil)
+        CGImageDestinationFinalize(d)
+
+        var o = opts(.none)
+        o.format = .png
+        o.watermarkPlacement = .stretch
+        o.watermarkPath = wmURL.path
+        o.watermarkOpacity = 50
+        let out = dir.appendingPathComponent("out.png")
+        try ImageResizer(options: o).process(source: src, destination: out)
+        // Red photo half under a half-transparent green mark: about half of each.
+        let px = pixel(read(out).0, x: 10, y: 50)
+        #expect((100...155).contains(Int(px[0])) && (100...155).contains(Int(px[1])))
+    }
+}

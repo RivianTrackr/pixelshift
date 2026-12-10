@@ -21,7 +21,7 @@ struct ContentView: View {
                 outputSection
             }
             .formStyle(.grouped)
-            .disabled(model.isRunning)
+            .disabled(model.isBusy)
         }
         .frame(width: 480)
         .frame(minHeight: 760)
@@ -31,21 +31,32 @@ struct ContentView: View {
     // MARK: Header: drop zone, progress or result
 
     @ViewBuilder private var header: some View {
-        if model.isRunning {
+        if model.isRunning || model.isScanning {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Resizing \(model.done) of \(model.total)")
+                    Text(model.isScanning ? "Finding images…" : "Resizing \(model.done) of \(model.total)")
                         .font(.headline)
                         .monospacedDigit()
                     Spacer()
                     Button("Cancel") { model.cancel() }
+                        .help(model.waiting.isEmpty ? "Stop resizing" : "Stop resizing and drop the waiting batches")
                 }
-                ProgressView(value: Double(model.done), total: Double(max(model.total, 1)))
-                Text(model.currentName.isEmpty ? " " : model.currentName)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                if model.isScanning {
+                    ProgressView().progressViewStyle(.linear)
+                } else {
+                    ProgressView(value: Double(model.done), total: Double(max(model.total, 1)))
+                }
+                HStack {
+                    Text(model.isScanning || model.currentName.isEmpty ? " " : model.currentName)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    if !model.waiting.isEmpty {
+                        Text(model.waiting.count == 1 ? "1 more batch waiting" : "\(model.waiting.count) more batches waiting")
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .frame(height: 96)
         } else {
@@ -121,7 +132,7 @@ struct ContentView: View {
     }
 
     private func summaryText(_ s: BatchSummary) -> String {
-        var parts = ["\(s.resized) resized"]
+        var parts = [s.resized == 1 ? "1 image resized" : "\(s.resized) images resized"]
         if s.copied > 0 { parts.append("\(s.copied) copied") }
         if s.skipped > 0 { parts.append("\(s.skipped) skipped") }
         let time = s.seconds < 1 ? "under a second" : String(format: "%.1fs", s.seconds)
@@ -223,7 +234,63 @@ struct ContentView: View {
             if m.canUpscale {
                 Toggle("Scale down only", isOn: $model.options.scaleDownOnly)
             }
+            if m != .none && m != .crop {
+                extraSizeRows
+            }
         }
+    }
+
+    @ViewBuilder private var extraSizeRows: some View {
+        let m = model.options.method
+        ForEach($model.options.extraSizes) { $size in
+            LabeledContent("Also save") {
+                HStack(spacing: 6) {
+                    if m.usesPercent {
+                        numberField(value: $size.percent, suffix: "%")
+                    } else {
+                        if m.usesWidth { numberField(value: $size.width, suffix: nil) } else { autoLabel }
+                        Text("×").foregroundStyle(.secondary)
+                        if m.usesHeight { numberField(value: $size.height, suffix: nil) } else { autoLabel }
+                    }
+                    TextField("", text: $size.suffix, prompt: Text("Suffix"))
+                        .frame(width: 70)
+                        .labelsHidden()
+                        .help("Added to the file name, like photo-600.jpg")
+                    Button {
+                        model.options.extraSizes.removeAll { $0.id == size.id }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Remove this size")
+                }
+            }
+        }
+        HStack {
+            if !model.options.extraSizes.isEmpty {
+                Text("Each size is saved with its own suffix. The main size uses the name suffix under Files.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("Add Size", action: addExtraSize)
+        }
+    }
+
+    /// A new size at half the last one, named after its numbers.
+    private func addExtraSize() {
+        let o = model.options
+        let last = o.extraSizes.last
+        let w = max(1, (last?.width ?? o.width) / 2)
+        let h = max(1, (last?.height ?? o.height) / 2)
+        let pct = max(1, ((last?.percent ?? o.percent) / 2).rounded())
+        let suffix: String = switch o.method {
+        case .percent: "-\(Int(pct))pct"
+        case .width: "-\(w)"
+        case .height: "-\(h)"
+        default: "-\(w)x\(h)"
+        }
+        model.options.extraSizes.append(ExtraSize(width: w, height: h, percent: pct, suffix: suffix))
     }
 
     private var metadataSection: some View {
@@ -259,6 +326,24 @@ struct ContentView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Button("Choose…", action: chooseWatermark)
+                    }
+                }
+                if model.options.watermarkPlacement != .stretch {
+                    Picker("Size", selection: $model.options.watermarkSize) {
+                        Text("Its own size").tag(0)
+                        Divider()
+                        ForEach([5, 10, 15, 20, 25, 33, 50, 75, 100], id: \.self) { pct in
+                            Text("\(pct)% of the photo’s width").tag(pct)
+                        }
+                    }
+                }
+                LabeledContent("Opacity") {
+                    HStack {
+                        Slider(value: opacityBinding, in: 5...100)
+                            .frame(width: 180)
+                        Text("\(model.options.watermarkOpacity)%")
+                            .monospacedDigit()
+                            .frame(width: 40, alignment: .trailing)
                     }
                 }
                 if model.options.watermarkPlacement != .stretch {
@@ -303,6 +388,11 @@ struct ContentView: View {
     private var qualityBinding: Binding<Double> {
         Binding(get: { Double(model.options.quality) },
                 set: { model.options.quality = Int($0.rounded()) })
+    }
+
+    private var opacityBinding: Binding<Double> {
+        Binding(get: { Double(model.options.watermarkOpacity) },
+                set: { model.options.watermarkOpacity = Int($0.rounded()) })
     }
 
     private var backgroundBinding: Binding<Color> {

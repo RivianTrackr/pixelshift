@@ -118,6 +118,25 @@ public struct RGBA: Codable, Equatable, Sendable {
     }
 }
 
+/// An additional output size saved alongside the main one. It uses the same
+/// resize method; only the numbers and the name suffix differ.
+public struct ExtraSize: Codable, Equatable, Sendable, Identifiable {
+    public var id = UUID()
+    public var width: Int
+    public var height: Int
+    public var percent: Double
+    public var suffix: String
+
+    public init(width: Int, height: Int, percent: Double, suffix: String) {
+        self.width = width
+        self.height = height
+        self.percent = percent
+        self.suffix = suffix
+    }
+
+    var cleanSuffix: String { ResizeOptions.clean(suffix) }
+}
+
 /// Every setting the window exposes. Defaults match the Resize Master
 /// settings that were in use when this app replaced it.
 public struct ResizeOptions: Codable, Equatable, Sendable {
@@ -133,6 +152,8 @@ public struct ResizeOptions: Codable, Equatable, Sendable {
     public var height = 1200
     public var percent = 100.0
     public var scaleDownOnly = true
+    /// More sizes to save from each image in the same run.
+    public var extraSizes: [ExtraSize] = []
 
     public var metadata: MetadataMode = .removeAll
     public var addArtistCopyright = false
@@ -148,6 +169,10 @@ public struct ResizeOptions: Codable, Equatable, Sendable {
     public var watermarkBookmark: Data?
     public var watermarkDx = 0
     public var watermarkDy = 0
+    /// Watermark width as a percentage of the picture's width; 0 keeps its own size.
+    public var watermarkSize = 0
+    /// 1–100.
+    public var watermarkOpacity = 100
 
     public var background = RGBA(r: 1, g: 1, b: 1, a: 0)
     public var format: OutputFormat = .jpeg
@@ -159,8 +184,30 @@ public struct ResizeOptions: Codable, Equatable, Sendable {
     public init() {}
 
     /// The suffix with characters that can't appear in file names removed.
-    public var cleanSuffix: String {
-        String(fileSuffix.filter { $0 != "/" && $0 != ":" }).trimmingCharacters(in: .whitespacesAndNewlines)
+    public var cleanSuffix: String { Self.clean(fileSuffix) }
+
+    static func clean(_ suffix: String) -> String {
+        String(suffix.filter { $0 != "/" && $0 != ":" }).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// Whether extra sizes apply: "Do not resize" and "Crop to aspect ratio"
+    /// produce one size whatever the numbers say.
+    public var usesExtraSizes: Bool { !extraSizes.isEmpty && method != .none && method != .crop }
+
+    /// One set of options per output size: the main size first, then each
+    /// extra size with its own numbers and suffix.
+    public var outputSizes: [ResizeOptions] {
+        var main = self
+        main.extraSizes = []
+        guard usesExtraSizes else { return [main] }
+        return [main] + extraSizes.map { size in
+            var o = main
+            o.width = size.width
+            o.height = size.height
+            o.percent = size.percent
+            o.fileSuffix = size.cleanSuffix
+            return o
+        }
     }
 
     /// A message for the first setting that would make resizing fail, or nil.
@@ -174,6 +221,19 @@ public struct ResizeOptions: Codable, Equatable, Sendable {
         if overwriteDPI && dpi <= 0 { return "DPI must be greater than zero." }
         if saveBesideOriginals && cleanSuffix.isEmpty {
             return "Add a name suffix (like -1200) when saving next to the originals, so the originals are never replaced."
+        }
+        if usesExtraSizes {
+            for (i, size) in extraSizes.enumerated() {
+                let n = "Extra size \(i + 1)"
+                if method.usesWidth && size.width <= 0 { return "\(n): width must be greater than zero." }
+                if method.usesHeight && size.height <= 0 { return "\(n): height must be greater than zero." }
+                if method.usesPercent && size.percent <= 0 { return "\(n): percent must be greater than zero." }
+                if size.cleanSuffix.isEmpty { return "\(n) needs a name suffix (like -600) so its files don’t replace the main size." }
+            }
+            let suffixes = outputSizes.map { $0.cleanSuffix.lowercased() }
+            if Set(suffixes).count != suffixes.count {
+                return "Each size needs a different name suffix, or their files would replace each other."
+            }
         }
         if watermarkPlacement != .none && (watermarkPath ?? "").isEmpty {
             return "Choose a watermark image, or set the watermark to None."
@@ -202,6 +262,7 @@ extension ResizeOptions {
         height = v(.height, height)
         percent = v(.percent, percent)
         scaleDownOnly = v(.scaleDownOnly, scaleDownOnly)
+        extraSizes = v(.extraSizes, extraSizes)
         if let mode = try? c.decodeIfPresent(MetadataMode.self, forKey: .metadata) {
             metadata = mode
         } else {
@@ -220,6 +281,8 @@ extension ResizeOptions {
         watermarkBookmark = v(.watermarkBookmark, watermarkBookmark)
         watermarkDx = v(.watermarkDx, watermarkDx)
         watermarkDy = v(.watermarkDy, watermarkDy)
+        watermarkSize = v(.watermarkSize, watermarkSize)
+        watermarkOpacity = v(.watermarkOpacity, watermarkOpacity)
         background = v(.background, background)
         format = v(.format, format)
         colorSpace = v(.colorSpace, colorSpace)

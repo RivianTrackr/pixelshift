@@ -26,7 +26,13 @@ final class AppModel {
     }
 
     // Progress
+    /// From a drop until its batch ends: dialogs, scanning and resizing.
+    private(set) var isBusy = false
+    /// Walking dropped folders to find the images.
+    private(set) var isScanning = false
     private(set) var isRunning = false
+    /// Drops and opened files that arrived while busy, handled in order afterwards.
+    private(set) var waiting: [[URL]] = []
     private(set) var done = 0
     private(set) var total = 0
     private(set) var currentName = ""
@@ -109,25 +115,42 @@ final class AppModel {
         process(panel.urls)
     }
 
+    /// Resizes dropped or opened files and folders. While a batch is in
+    /// progress, new ones wait their turn.
     func process(_ urls: [URL]) {
-        guard !isRunning, !urls.isEmpty else { return }
+        guard !urls.isEmpty else { return }
         NSApp.activate()
+        if isBusy {
+            waiting.append(urls)
+            return
+        }
+        isBusy = true
+        runTask = Task {
+            await handle(urls)
+            isBusy = false
+            isScanning = false
+            isRunning = false
+            if !waiting.isEmpty { process(waiting.removeFirst()) }
+        }
+    }
 
+    private func handle(_ urls: [URL]) async {
         if let problem = options.validationError {
             alert("Some resizing settings need fixing.", problem)
             return
         }
 
         // Reopen the watermark through its bookmark (needed in the sandbox),
-        // just long enough for the resizer to load it into memory.
+        // just long enough for the resizers to load it into memory.
         let watermark = WatermarkAccess(options: options)
         if let fresh = watermark.refreshedBookmark { options.watermarkBookmark = fresh }
         var runOptions = options
         if let path = watermark.url?.path { runOptions.watermarkPath = path }
+        let sizes = runOptions.outputSizes
 
-        let resizer: ImageResizer
+        let resizers: [ImageResizer]
         do {
-            resizer = try ImageResizer(options: runOptions)
+            resizers = try sizes.map { try ImageResizer(options: $0) }
             watermark.stop()
         } catch {
             watermark.stop()
@@ -144,11 +167,21 @@ final class AppModel {
             placement = .folder(destination)
         }
 
-        var jobs = BatchJobs.collect(from: urls, placement: placement, format: options.format,
-                                     suffix: options.cleanSuffix, copyNonImageFiles: options.copyNonImageFiles)
+        // Walking big folders can take a while, so do it off the main thread.
+        isScanning = true
+        let format = options.format, copyOthers = options.copyNonImageFiles
+        let suffixes = sizes.map(\.cleanSuffix)
+        let scan = Task.detached(priority: .userInitiated) {
+            BatchJobs.collect(from: urls, placement: placement, format: format,
+                              suffixes: suffixes, copyNonImageFiles: copyOthers)
+        }
+        var jobs = await withTaskCancellationHandler { await scan.value } onCancel: { scan.cancel() }
+        isScanning = false
+        if Task.isCancelled { return }
+
         guard !jobs.isEmpty else {
             alert("Nothing to resize.", options.saveBesideOriginals
-                  ? "None of the dropped items are images this Mac can read, or they were all resized before (their names already end in “\(options.cleanSuffix)”)."
+                  ? "None of the dropped items are images this Mac can read, or they were all resized before (their names already end in the name suffix)."
                   : "None of the dropped items are images this Mac can read.")
             return
         }
@@ -176,10 +209,14 @@ final class AppModel {
             return firstFolder
         }())
         guard resolveConflicts(&jobs, alreadyConfirmed: consented, summary: &summary) else { return }
-        run(jobs, resizer: resizer, summary: summary)
+        await run(jobs, resizers: resizers, summary: summary)
     }
 
-    func cancel() { runTask?.cancel() }
+    /// Stops the current batch and drops any waiting ones.
+    func cancel() {
+        waiting.removeAll()
+        runTask?.cancel()
+    }
 
     func confirmQuitWhileRunning() -> NSApplication.TerminateReply {
         let a = NSAlert()
@@ -267,63 +304,61 @@ final class AppModel {
         return true
     }
 
-    private func run(_ jobs: [BatchJob], resizer: ImageResizer, summary initial: BatchSummary) {
+    private func run(_ jobs: [BatchJob], resizers: [ImageResizer], summary initial: BatchSummary) async {
         isRunning = true
         done = 0
         total = jobs.count
         currentName = ""
         summary = nil
 
-        runTask = Task {
-            let activity = ProcessInfo.processInfo.beginActivity(
-                options: [.userInitiated, .idleSystemSleepDisabled], reason: "Resizing images")
-            defer { ProcessInfo.processInfo.endActivity(activity) }
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiated, .idleSystemSleepDisabled], reason: "Resizing images")
+        defer { ProcessInfo.processInfo.endActivity(activity) }
 
-            var summary = initial
-            let start = Date()
-            let width = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        var summary = initial
+        let start = Date()
+        let width = max(2, min(ProcessInfo.processInfo.activeProcessorCount, 8))
 
-            await withTaskGroup(of: (BatchJob, String?).self) { group in
-                var queue = jobs.makeIterator()
-                for _ in 0..<width {
-                    guard let job = queue.next() else { break }
-                    group.addTask { (job, Self.perform(job, resizer)) }
+        await withTaskGroup(of: (BatchJob, String?).self) { group in
+            var queue = jobs.makeIterator()
+            for _ in 0..<width {
+                guard let job = queue.next() else { break }
+                group.addTask { (job, Self.perform(job, resizers)) }
+            }
+            while let (job, error) = await group.next() {
+                done += 1
+                currentName = job.displayName
+                if let error {
+                    summary.failures.append((job.displayName, error))
+                } else if job.kind == .resize {
+                    summary.resized += 1
+                    summary.outputs.append(job.destination)
+                } else {
+                    summary.copied += 1
+                    summary.outputs.append(job.destination)
                 }
-                while let (job, error) = await group.next() {
-                    done += 1
-                    currentName = job.displayName
-                    if let error {
-                        summary.failures.append((job.displayName, error))
-                    } else if job.kind == .resize {
-                        summary.resized += 1
-                        summary.outputs.append(job.destination)
-                    } else {
-                        summary.copied += 1
-                        summary.outputs.append(job.destination)
-                    }
-                    if Task.isCancelled {
-                        summary.cancelled = true
-                        group.cancelAll()
-                        continue
-                    }
-                    if let next = queue.next() {
-                        group.addTask { (next, Self.perform(next, resizer)) }
-                    }
+                if Task.isCancelled {
+                    summary.cancelled = true
+                    group.cancelAll()
+                    continue
+                }
+                if let next = queue.next() {
+                    group.addTask { (next, Self.perform(next, resizers)) }
                 }
             }
-
-            summary.seconds = Date().timeIntervalSince(start)
-            self.summary = summary
-            isRunning = false
-            notifyIfInBackground(summary)
         }
+
+        summary.seconds = Date().timeIntervalSince(start)
+        self.summary = summary
+        isRunning = false
+        notifyIfInBackground(summary)
     }
 
-    nonisolated private static func perform(_ job: BatchJob, _ resizer: ImageResizer) -> String? {
+    nonisolated private static func perform(_ job: BatchJob, _ resizers: [ImageResizer]) -> String? {
         do {
             switch job.kind {
             case .resize:
-                try resizer.process(source: job.source, destination: job.destination)
+                try resizers[job.sizeIndex].process(source: job.source, destination: job.destination)
             case .copy:
                 let fm = FileManager.default
                 try fm.createDirectory(at: job.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -346,8 +381,8 @@ final class AppModel {
             let content = UNMutableNotificationContent()
             content.title = s.cancelled ? "Resizing stopped" : "Resizing complete"
             content.body = s.failures.isEmpty
-                ? "\(s.resized) images resized. Click to open the folder."
-                : "\(s.resized) images resized, \(s.failures.count) failed. Click to open the folder."
+                ? "\(s.resized == 1 ? "1 image" : "\(s.resized) images") resized. Click to open the folder."
+                : "\(s.resized == 1 ? "1 image" : "\(s.resized) images") resized, \(s.failures.count) failed. Click to open the folder."
             content.userInfo = ["folder": s.destination.path]
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
@@ -447,6 +482,8 @@ enum FolderAccess {
             guard let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope],
                                      relativeTo: nil, bookmarkDataIsStale: &stale)
             else { continue }
+            // Older builds could save the same folder more than once.
+            guard !granted.contains(where: { $0.standardizedFileURL.path == url.standardizedFileURL.path }) else { continue }
             _ = url.startAccessingSecurityScopedResource()
             granted.append(url)
             kept.append(stale ? (WatermarkAccess.bookmark(for: url) ?? data) : data)
@@ -474,6 +511,8 @@ enum FolderAccess {
         panel.message = "PixelShift needs permission to save resized images in “\(folder.lastPathComponent)”. Click Allow. You’ll only be asked once for this folder."
         guard panel.runModal() == .OK, let url = panel.url else { return false }
 
+        // Picking a folder already on the list replaces its old entry.
+        forget(url)
         if let data = WatermarkAccess.bookmark(for: url) {
             var all = UserDefaults.standard.array(forKey: key) as? [Data] ?? []
             all.append(data)
@@ -482,5 +521,32 @@ enum FolderAccess {
         _ = url.startAccessingSecurityScopedResource()
         granted.append(url)
         return canWrite(folder)
+    }
+
+    /// Folders PixelShift is allowed to save into, for Settings.
+    static var folders: [URL] {
+        granted.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    /// Removes the permission for one folder. PixelShift asks again next time.
+    static func forget(_ folder: URL) {
+        let target = folder.standardizedFileURL.path
+        for url in granted where url.standardizedFileURL.path == target {
+            url.stopAccessingSecurityScopedResource()
+        }
+        granted.removeAll { $0.standardizedFileURL.path == target }
+        let kept = (UserDefaults.standard.array(forKey: key) as? [Data] ?? []).filter { data in
+            var stale = false
+            let url = try? URL(resolvingBookmarkData: data, options: [.withSecurityScope, .withoutUI],
+                               relativeTo: nil, bookmarkDataIsStale: &stale)
+            return url?.standardizedFileURL.path != target
+        }
+        UserDefaults.standard.set(kept, forKey: key)
+    }
+
+    static func forgetAll() {
+        granted.forEach { $0.stopAccessingSecurityScopedResource() }
+        granted.removeAll()
+        UserDefaults.standard.removeObject(forKey: key)
     }
 }

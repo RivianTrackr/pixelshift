@@ -7,9 +7,19 @@ public struct BatchJob: Sendable, Equatable {
     public var source: URL
     public var destination: URL
     public var kind: Kind
+    /// Which output size this is, as an index into `ResizeOptions.outputSizes`.
+    public var sizeIndex = 0
 
     /// Where the result goes relative to the chosen folder, for display.
     public var displayName: String
+
+    public init(source: URL, destination: URL, kind: Kind, sizeIndex: Int = 0, displayName: String) {
+        self.source = source
+        self.destination = destination
+        self.kind = kind
+        self.sizeIndex = sizeIndex
+        self.displayName = displayName
+    }
 }
 
 public enum BatchJobs {
@@ -55,9 +65,19 @@ public enum BatchJobs {
     /// would be a pointless duplicate).
     public static func collect(from urls: [URL], placement: Placement, format: OutputFormat,
                                suffix: String, copyNonImageFiles: Bool) -> [BatchJob] {
+        collect(from: urls, placement: placement, format: format, suffixes: [suffix], copyNonImageFiles: copyNonImageFiles)
+    }
+
+    /// Jobs for every output size: each image gets one job per entry in
+    /// `suffixes` (the main size first), each non-image file one copy job.
+    /// Checks for cancellation while walking folders and returns nothing if cancelled.
+    public static func collect(from urls: [URL], placement: Placement, format: OutputFormat,
+                               suffixes: [String], copyNonImageFiles: Bool) -> [BatchJob] {
         let fm = FileManager.default
         var jobs: [BatchJob] = []
         var claimed = Set<String>()
+
+        let earlierResults = suffixes.filter { !$0.isEmpty }
 
         func add(_ file: URL, relativeDir: String) {
             let name = file.lastPathComponent
@@ -68,14 +88,7 @@ public enum BatchJobs {
 
             let stem = isImage ? file.deletingPathExtension().lastPathComponent : (name as NSString).deletingPathExtension
             // Beside the originals, skip results of an earlier run (photo-1200.jpg).
-            if beside && !suffix.isEmpty && stem.hasSuffix(suffix) { return }
-
-            let ext = isImage ? format.fileExtension : (name as NSString).pathExtension
-            let base = isImage ? stem + suffix : stem
-            func fileName(_ n: Int?) -> String {
-                let numbered = n.map { "\(base) \($0)" } ?? base
-                return ext.isEmpty ? numbered : "\(numbered).\(ext)"
-            }
+            if beside && earlierResults.contains(where: { stem.hasSuffix($0) }) { return }
 
             let folder: URL
             let shownDir: String
@@ -88,22 +101,33 @@ public enum BatchJobs {
                 shownDir = folder.lastPathComponent
             }
 
-            // Two inputs that land on one name (photo.png + photo.jpg) get a number.
-            var outName = fileName(nil)
-            var n = 2
-            while claimed.contains(folder.appendingPathComponent(outName).path.lowercased()) {
-                outName = fileName(n)
-                n += 1
-            }
-            let destination = folder.appendingPathComponent(outName)
-            claimed.insert(destination.path.lowercased())
+            let ext = isImage ? format.fileExtension : (name as NSString).pathExtension
+            let outputs = isImage ? Array(suffixes.enumerated()) : [(0, "")]
+            for (index, suffix) in outputs {
+                let base = stem + suffix
+                func fileName(_ n: Int?) -> String {
+                    let numbered = n.map { "\(base) \($0)" } ?? base
+                    return ext.isEmpty ? numbered : "\(numbered).\(ext)"
+                }
 
-            jobs.append(BatchJob(
-                source: file,
-                destination: destination,
-                kind: isImage ? .resize : .copy,
-                displayName: shownDir.isEmpty ? outName : "\(shownDir)/\(outName)"
-            ))
+                // Two inputs that land on one name (photo.png + photo.jpg) get a number.
+                var outName = fileName(nil)
+                var n = 2
+                while claimed.contains(folder.appendingPathComponent(outName).path.lowercased()) {
+                    outName = fileName(n)
+                    n += 1
+                }
+                let destination = folder.appendingPathComponent(outName)
+                claimed.insert(destination.path.lowercased())
+
+                jobs.append(BatchJob(
+                    source: file,
+                    destination: destination,
+                    kind: isImage ? .resize : .copy,
+                    sizeIndex: index,
+                    displayName: shownDir.isEmpty ? outName : "\(shownDir)/\(outName)"
+                ))
+            }
         }
 
         for url in urls {
@@ -124,6 +148,7 @@ public enum BatchJobs {
 
             var files: [URL] = []
             for case let file as URL in walker {
+                if Task.isCancelled { return [] }
                 if (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true {
                     files.append(file)
                 }
@@ -131,6 +156,7 @@ public enum BatchJobs {
             files.sort { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
 
             for file in files {
+                if Task.isCancelled { return [] }
                 let parent = file.deletingLastPathComponent().standardizedFileURL.path
                 var sub = parent.hasPrefix(basePath) ? String(parent.dropFirst(basePath.count)) : ""
                 if sub.hasPrefix("/") { sub.removeFirst() }

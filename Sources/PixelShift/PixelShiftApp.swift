@@ -23,7 +23,6 @@ struct PixelShiftApp: App {
             CommandGroup(replacing: .newItem) {
                 Button("Open…") { model.chooseFilesAndProcess() }
                     .keyboardShortcut("o")
-                    .disabled(model.isRunning)
             }
             CommandMenu("Presets") {
                 Group {
@@ -43,7 +42,7 @@ struct PixelShiftApp: App {
                     Button("Update Preset with Current Settings") { model.updateSelectedPreset() }
                         .disabled(!model.presetIsModified)
                 }
-                .disabled(model.isRunning)
+                .disabled(model.isBusy)
             }
         }
 
@@ -125,7 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         MainActor.assumeIsolated {
-            AppModel.shared.isRunning ? AppModel.shared.confirmQuitWhileRunning() : .terminateNow
+            AppModel.shared.isRunning || AppModel.shared.isScanning ? AppModel.shared.confirmQuitWhileRunning() : .terminateNow
         }
     }
 

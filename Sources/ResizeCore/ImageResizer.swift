@@ -162,8 +162,12 @@ public final class ImageResizer: @unchecked Sendable {
         ctx.draw(source, in: canvas)
 
         if let wm = watermark, options.watermarkPlacement != .none {
+            ctx.saveGState()
+            ctx.setAlpha(Double(min(max(options.watermarkOpacity, 1), 100)) / 100)
+            ctx.interpolationQuality = .high
             ctx.draw(wm, in: watermarkRect(watermarkWidth: wm.width, watermarkHeight: wm.height,
                                            canvasWidth: outW, canvasHeight: outH))
+            ctx.restoreGState()
         }
 
         guard let out = ctx.makeImage() else { throw ResizeError.cannotRender }
@@ -177,8 +181,11 @@ public final class ImageResizer: @unchecked Sendable {
         let p = options.watermarkPlacement
         if p == .stretch { return CGRect(x: 0, y: 0, width: W, height: H) }
 
-        // Never let the mark be larger than the picture.
-        let s = min(1, W / Double(watermarkWidth), H / Double(watermarkHeight))
+        // Its own size, or a share of the picture's width; never larger than the picture.
+        let wanted = options.watermarkSize > 0
+            ? W * Double(min(options.watermarkSize, 100)) / 100 / Double(watermarkWidth)
+            : 1
+        let s = min(wanted, W / Double(watermarkWidth), H / Double(watermarkHeight))
         let ww = Double(watermarkWidth) * s
         let wh = Double(watermarkHeight) * s
         let dx = Double(options.watermarkDx)
