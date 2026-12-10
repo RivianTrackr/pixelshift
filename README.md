@@ -24,20 +24,21 @@ PixelShift updates itself. Choose **PixelShift → Check for Updates…** at any
 - **Drop** images or folders on the window or on the Dock icon, or click **Choose Files…** (⌘O).
 - **Right-click** images or folders in Finder and choose **Resize with PixelShift** (under Quick Actions or Services).
 - Every image is processed with the settings in the window. Results go to a folder you choose, or next to the originals with a name suffix such as `photo-1200.jpg`.
+- Drop more while a batch is running and it waits its turn. **Cancel** stops the current batch and any waiting ones.
 
 ## Features
 
-- **Resize:** by percent, width, height, fit inside a box, crop to an aspect ratio, or crop then fit. Optionally only ever scale down.
+- **Resize:** by percent, width, height, fit inside a box, crop to an aspect ratio, or crop then fit. Optionally only ever scale down. Click **Add Size** to save several sizes of each image in one run, each with its own name suffix (`photo.jpg`, `photo-600.jpg`, `photo-300.jpg`).
 - **Formats:** JPEG, PNG, TIFF and HEIC, with a quality setting, a color space (original, sRGB, Display P3, Adobe RGB) and a fill color for transparent areas.
 - **Metadata:** remove all of it, keep all of it (EXIF, IPTC and XMP), or keep everything except location. Add artist and copyright, or set the DPI. Photos are always saved upright.
-- **Watermark:** any image, in nine positions or stretched, with offsets from the edge.
+- **Watermark:** any image, in nine positions or stretched, at its own size or a share of the photo's width, with adjustable opacity and offsets from the edge.
 - **Folders:** keeps the folder structure, can copy non-image files along, can ask before replacing files, and always warns before saving over the originals.
 - **Presets:** save settings as named presets and switch between them with ⌘1–⌘9.
 - Uses every core, keeps the Mac awake while it works, and notifies you when a batch is done.
 
 ## Privacy
 
-PixelShift runs entirely on your Mac inside Apple's App Sandbox. It only opens the files you give it, collects no data and has no analytics. Its only network request is the update check, which goes to this repository's GitHub Releases.
+PixelShift runs entirely on your Mac inside Apple's App Sandbox. It only opens the files you give it, collects no data and has no analytics. Its only network request is the update check, which goes to this repository's GitHub Releases. Folders you let it save into are listed in **PixelShift → Settings…**, where you can forget them.
 
 ## Build from source
 
