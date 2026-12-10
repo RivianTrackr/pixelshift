@@ -25,10 +25,7 @@ struct ContentView: View {
         }
         .frame(width: 480)
         .frame(minHeight: 760)
-        .onDrop(of: [.fileURL], isTargeted: $isTargeted) { providers in
-            loadURLs(providers) { model.process($0) }
-            return true
-        }
+        .overlay(FileDropTarget(isTargeted: $isTargeted) { model.process($0) })
     }
 
     // MARK: Header: drop zone, progress or result
@@ -384,19 +381,4 @@ struct ContentView: View {
         }
     }
 
-    private func loadURLs(_ providers: [NSItemProvider], then handle: @escaping ([URL]) -> Void) {
-        let group = DispatchGroup()
-        let lock = NSLock()
-        var urls: [URL] = []
-        for p in providers where p.canLoadObject(ofClass: URL.self) {
-            group.enter()
-            _ = p.loadObject(ofClass: URL.self) { url, _ in
-                if let url, url.isFileURL { lock.lock(); urls.append(url); lock.unlock() }
-                group.leave()
-            }
-        }
-        group.notify(queue: .main) {
-            handle(urls.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending })
-        }
-    }
 }
